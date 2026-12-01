@@ -22,6 +22,13 @@
  * - A package npm marks vulnerable only through others (`via` names packages) is acknowledged only
  *   when every one of them is; a cycle, or a package npm does not describe, is not.
  * - A row whose `reviewBy` has passed acknowledges nothing, so the gate refuses again that day.
+ * - A package that carries an acknowledged advisory itself, and that npm says can be fixed within
+ *   its range (`fixAvailable`), FAILS: the allowlist says such a package is fixed, not
+ *   acknowledged. The one exception is a fix FORGE-121's wait still holds, which the row declares
+ *   as `fixHeldUntil`, at most six days after it was written and no later than its reviewBy; it
+ *   is reported as held through that day and fails the day after. A breaking fix is reported,
+ *   never failed, since taking it is a decision. Ported 2026-12-01 from the template's and
+ *   Weaver's audit-security.ts, where the same recheck and hold were built.
  * It refuses to judge any manifest until its corpus passes, and exits 2 on a refusal.
  */
 
@@ -42,10 +49,14 @@ interface Advisory {
   title?: string
   severity?: Severity
 }
+/** npm audit's `fixAvailable`: false, true, or the upgrade that would fix it. */
+type FixAvailable = boolean | { name?: string; version?: string; isSemVerMajor?: boolean }
+
 interface Vulnerability {
   name: string
   severity: Severity
   via: (string | Advisory)[]
+  fixAvailable?: FixAvailable
 }
 export interface Row {
   category: string
@@ -53,10 +64,25 @@ export interface Row {
   advisories: string[]
   addedAt: string
   reviewBy: string
+  /** The day the row was last re-measured, when later than addedAt. */
+  reviewedAt?: string
+  /** The last day FORGE-121's wait holds this package's own in-range fix. */
+  fixHeldUntil?: string
+}
+
+/** FORGE-121's wait: a published version waits this many days before a WBD repo adopts it. */
+const FORGE_121_WAIT_DAYS = 6
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
+/** `iso` plus `days`, as an ISO date, in UTC so no local offset moves the day. */
+function addDays(iso: string, days: number): string {
+  const [y, m, d] = iso.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
 }
 
 /** The GHSA id an advisory's url ends with, or null. */
-const ghsaOf = (a: Advisory): string | null => /(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})$/.exec(a.url ?? '')?.[1] ?? null
+const ghsaOf = (a: Advisory): string | null =>
+  /(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})$/.exec(a.url ?? '')?.[1] ?? null
 
 /** Whether an advisory is acknowledged by an unexpired row naming its package and its id. */
 function advisoryAcknowledged(a: Advisory, rows: Record<string, Row>, today: string): boolean {
@@ -84,20 +110,56 @@ function acknowledged(
   )
 }
 
+/**
+ * What npm's fix verdict says of an acknowledged package that carries an advisory itself:
+ * `fixable` (a fix in range: it should be taken, so it fails), `held` (that fix, held by its own
+ * row's fixHeldUntil through that day), `major` (only a breaking fix: reported), or `none`.
+ * A package marked vulnerable only through others is judged through them, never here.
+ */
+export function recheck(
+  v: Vulnerability,
+  rows: Record<string, Row>,
+  today: string
+): 'none' | 'fixable' | 'held' | 'major' {
+  if (!v.via.some(x => typeof x !== 'string')) return 'none'
+  const fix = v.fixAvailable ?? false
+  if (fix === false) return 'none'
+  if (typeof fix === 'object' && fix.isSemVerMajor === true) return 'major'
+  const until = rows[v.name]?.fixHeldUntil
+  return until !== undefined && today <= until ? 'held' : 'fixable'
+}
+
 /** The packages at or above `level` that no unexpired row acknowledges, and those it does. */
 export function judge(
   audit: { vulnerabilities?: Record<string, Vulnerability> },
   rows: Record<string, Row>,
   level: Severity,
   today: string
-): { unacknowledged: Vulnerability[]; acknowledged: Vulnerability[] } {
+): {
+  unacknowledged: Vulnerability[]
+  acknowledged: Vulnerability[]
+  fixable: Vulnerability[]
+  held: Vulnerability[]
+  major: Vulnerability[]
+} {
   const vulns = audit.vulnerabilities ?? {}
   const floor = SEVERITY.indexOf(level)
-  const out = { unacknowledged: [] as Vulnerability[], acknowledged: [] as Vulnerability[] }
+  const out = {
+    unacknowledged: [] as Vulnerability[],
+    acknowledged: [] as Vulnerability[],
+    fixable: [] as Vulnerability[],
+    held: [] as Vulnerability[],
+    major: [] as Vulnerability[]
+  }
   for (const v of Object.values(vulns)) {
     if (SEVERITY.indexOf(v.severity) < floor) continue
-    if (acknowledged(v.name, vulns, rows, today)) out.acknowledged.push(v)
-    else out.unacknowledged.push(v)
+    if (!acknowledged(v.name, vulns, rows, today)) {
+      out.unacknowledged.push(v)
+      continue
+    }
+    out.acknowledged.push(v)
+    const r = recheck(v, rows, today)
+    if (r !== 'none') out[r].push(v)
   }
   return out
 }
@@ -122,8 +184,18 @@ function selfTest(): string[] {
   const audit = (vulns: Vulnerability[]) => ({
     vulnerabilities: Object.fromEntries(vulns.map(v => [v.name, v]))
   })
-  const crossSpawn: Vulnerability = { name: 'cross-spawn', severity: 'critical', via: [adv('cross-spawn', GHSA)] }
-  const cases: { label: string; vulns: Vulnerability[]; level: Severity; today: string; open: string[] }[] = [
+  const crossSpawn: Vulnerability = {
+    name: 'cross-spawn',
+    severity: 'critical',
+    via: [adv('cross-spawn', GHSA)]
+  }
+  const cases: {
+    label: string
+    vulns: Vulnerability[]
+    level: Severity
+    today: string
+    open: string[]
+  }[] = [
     {
       label: 'CATCH an unacknowledged critical',
       vulns: [{ name: 'tar', severity: 'critical', via: [adv('tar', 'GHSA-aaaa-bbbb-cccc')] }],
@@ -131,7 +203,13 @@ function selfTest(): string[] {
       today: '2026-12-02',
       open: ['tar']
     },
-    { label: 'IGNORE an acknowledged advisory', vulns: [crossSpawn], level: 'critical', today: '2026-12-02', open: [] },
+    {
+      label: 'IGNORE an acknowledged advisory',
+      vulns: [crossSpawn],
+      level: 'critical',
+      today: '2026-12-02',
+      open: []
+    },
     {
       label: 'IGNORE a package vulnerable only through an acknowledged one',
       vulns: [crossSpawn, { name: 'eslint', severity: 'critical', via: ['cross-spawn'] }],
@@ -152,7 +230,13 @@ function selfTest(): string[] {
     },
     {
       label: 'CATCH a new advisory on an acknowledged package',
-      vulns: [{ name: 'cross-spawn', severity: 'critical', via: [adv('cross-spawn', 'GHSA-zzzz-yyyy-xxxx')] }],
+      vulns: [
+        {
+          name: 'cross-spawn',
+          severity: 'critical',
+          via: [adv('cross-spawn', 'GHSA-zzzz-yyyy-xxxx')]
+        }
+      ],
       level: 'critical',
       today: '2026-12-02',
       open: ['cross-spawn']
@@ -173,7 +257,9 @@ function selfTest(): string[] {
     },
     {
       label: 'IGNORE a moderate at level high',
-      vulns: [{ name: 'x', severity: 'moderate', via: [adv('x', 'GHSA-aaaa-bbbb-cccc', 'moderate')] }],
+      vulns: [
+        { name: 'x', severity: 'moderate', via: [adv('x', 'GHSA-aaaa-bbbb-cccc', 'moderate')] }
+      ],
       level: 'high',
       today: '2026-12-02',
       open: []
@@ -211,23 +297,168 @@ function selfTest(): string[] {
     }
   ]
   for (const c of cases) {
-    const got = judge(audit(c.vulns), rows, c.level, c.today).unacknowledged.map(v => v.name).sort()
+    const got = judge(audit(c.vulns), rows, c.level, c.today)
+      .unacknowledged.map(v => v.name)
+      .sort()
     const want = [...c.open].sort()
     if (JSON.stringify(got) !== JSON.stringify(want)) {
       failures.push(`${c.label}: open ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)
     }
   }
+
+  // The fix recheck and FORGE-121's hold. Each case names the class it expects exactly.
+  const held: Record<string, Row> = {
+    'cross-spawn': { ...rows['cross-spawn'], fixHeldUntil: '2026-12-04' }
+  }
+  const fixed = (fixAvailable: FixAvailable): Vulnerability => ({ ...crossSpawn, fixAvailable })
+  const recheckCases: {
+    label: string
+    v: Vulnerability
+    rows: Record<string, Row>
+    today: string
+    want: string
+  }[] = [
+    {
+      label: 'CATCH a fix in range on an acknowledged package',
+      v: fixed(true),
+      rows,
+      today: '2026-12-02',
+      want: 'fixable'
+    },
+    {
+      label: 'CATCH a targeted non-breaking fix too',
+      v: fixed({ name: 'cross-spawn', version: '7.1.2', isSemVerMajor: false }),
+      rows,
+      today: '2026-12-02',
+      want: 'fixable'
+    },
+    {
+      label: 'CATCH the day after fixHeldUntil, the held fix fails again',
+      v: fixed(true),
+      rows: held,
+      today: '2026-12-05',
+      want: 'fixable'
+    },
+    {
+      label: 'IGNORE a fix FORGE-121 holds, through its last day',
+      v: fixed(true),
+      rows: held,
+      today: '2026-12-04',
+      want: 'held'
+    },
+    {
+      label: 'IGNORE a breaking fix: reported, not failed',
+      v: fixed({ name: 'cross-spawn', version: '8.0.0', isSemVerMajor: true }),
+      rows,
+      today: '2026-12-02',
+      want: 'major'
+    },
+    { label: 'IGNORE no fix published', v: fixed(false), rows, today: '2026-12-02', want: 'none' },
+    {
+      label: 'IGNORE a package vulnerable only through others: judged through them',
+      v: { name: 'eslint', severity: 'critical', via: ['cross-spawn'], fixAvailable: true },
+      rows,
+      today: '2026-12-02',
+      want: 'none'
+    },
+    {
+      label: "CATCH a hold on another package's row does not hold this one",
+      v: {
+        name: 'tar',
+        severity: 'critical',
+        via: [adv('tar', 'GHSA-aaaa-bbbb-cccc')],
+        fixAvailable: true
+      },
+      rows: { ...held, tar: { ...rows['cross-spawn'], advisories: ['GHSA-aaaa-bbbb-cccc'] } },
+      today: '2026-12-02',
+      want: 'fixable'
+    }
+  ]
+  for (const c of recheckCases) {
+    const got = recheck(c.v, c.rows, c.today)
+    if (got !== c.want) failures.push(`${c.label}: ${got}, not ${c.want}`)
+  }
+  if (judge(audit([fixed(true)]), rows, 'critical', '2026-12-02').fixable.length !== 1) {
+    failures.push('CATCH judge reports a fix in range as fixable: it did not')
+  }
+
+  // The row checks. The two non-dates are chosen so ONLY the format check refuses them: 'soon'
+  // would also be refused by the six-day bound, so a case built on it passes with that check gone.
+  const row = (extra: Partial<Row>): Record<string, Row> => ({
+    'cross-spawn': { ...rows['cross-spawn'], reason: 'r'.repeat(80), ...extra }
+  })
+  const rowCases: { label: string; rows: Record<string, Row>; refused: boolean }[] = [
+    { label: 'IGNORE a complete row', rows: row({}), refused: false },
+    {
+      label: 'IGNORE a hold of exactly six days',
+      rows: row({ reviewBy: '2026-12-07', fixHeldUntil: '2026-12-07' }),
+      refused: false
+    },
+    {
+      label: 'IGNORE a hold within six days of a later reviewedAt',
+      rows: row({ reviewedAt: '2026-12-03', reviewBy: '2026-12-09', fixHeldUntil: '2026-12-09' }),
+      refused: false
+    },
+    {
+      label: 'CATCH a hold past six days',
+      rows: row({ reviewBy: '2026-12-08', fixHeldUntil: '2026-12-08' }),
+      refused: true
+    },
+    {
+      label: 'CATCH a hold past reviewBy',
+      rows: row({ fixHeldUntil: '2026-12-05' }),
+      refused: true
+    },
+    {
+      label: 'CATCH a non-date fixHeldUntil inside the bounds',
+      rows: row({ fixHeldUntil: '2026-12-0' }),
+      refused: true
+    },
+    {
+      label: 'CATCH a non-date reviewedAt that would stretch a hold',
+      rows: row({ reviewedAt: '2026-12-1', reviewBy: '2026-12-09', fixHeldUntil: '2026-12-09' }),
+      refused: true
+    },
+    { label: 'CATCH a row naming no advisories', rows: row({ advisories: [] }), refused: true },
+    { label: 'CATCH a row with no reason', rows: row({ reason: 'short' }), refused: true }
+  ]
+  for (const c of rowCases) {
+    if ((rowsProblem(c.rows) !== null) !== c.refused) {
+      failures.push(`${c.label}: ${c.refused ? 'not refused' : `refused: ${rowsProblem(c.rows)}`}`)
+    }
+  }
+  corpusSize = cases.length + recheckCases.length + 1 + rowCases.length
   return failures
 }
 
-function rowsProblem(rows: Record<string, Row>): string | null {
+/** How many cases the corpus ran, counted where they are, never written down beside them. */
+let corpusSize = 0
+
+export function rowsProblem(rows: Record<string, Row>): string | null {
   for (const [pkg, r] of Object.entries(rows)) {
     if (!Array.isArray(r.advisories) || r.advisories.length === 0) {
       return `${pkg}'s row names no advisories, so it would acknowledge any advisory on the package`
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.reviewBy ?? '')) return `${pkg}'s row has no reviewBy date`
+    if (!ISO_DATE.test(r.reviewBy ?? '')) return `${pkg}'s row has no reviewBy date`
+    if (!ISO_DATE.test(r.addedAt ?? '')) return `${pkg}'s row has no addedAt date`
     if (typeof r.reason !== 'string' || r.reason.trim().length < 80) {
       return `${pkg}'s row says too little of why it is safe to acknowledge`
+    }
+    for (const field of ['reviewedAt', 'fixHeldUntil'] as const) {
+      const v = r[field]
+      if (v !== undefined && !ISO_DATE.test(v)) return `${pkg}'s ${field} "${v}" is not a date`
+    }
+    // A hold is FORGE-121's wait and nothing longer: the fix was published on or before the day
+    // the hold was written, so its wait ends within six days of it, and never after the row does.
+    if (r.fixHeldUntil !== undefined) {
+      const written = r.reviewedAt && r.reviewedAt > r.addedAt ? r.reviewedAt : r.addedAt
+      const latest = addDays(written, FORGE_121_WAIT_DAYS)
+      if (r.fixHeldUntil > latest) {
+        return `${pkg} holds its fix until ${r.fixHeldUntil}, past ${latest}, six days after ${written}`
+      }
+      if (r.fixHeldUntil > r.reviewBy) {
+        return `${pkg} holds its fix until ${r.fixHeldUntil}, past its reviewBy ${r.reviewBy}`
+      }
     }
   }
   return null
@@ -241,7 +472,7 @@ function main(): number {
     return 2
   }
   if (process.argv.includes('--self-test')) {
-    console.log('PASS: the corpus holds (12 cases)')
+    console.log(`PASS: the corpus holds (${corpusSize} cases)`)
     return 0
   }
   const arg = (name: string) => {
@@ -268,26 +499,53 @@ function main(): number {
   try {
     audit = JSON.parse(ran.stdout)
   } catch {
-    console.error(`REFUSED: npm audit in ${manifest} answered no JSON: ${ran.stderr.trim().slice(0, 300)}`)
+    console.error(
+      `REFUSED: npm audit in ${manifest} answered no JSON: ${ran.stderr.trim().slice(0, 300)}`
+    )
     return 2
   }
   const today = new Date().toISOString().slice(0, 10)
-  const { unacknowledged, acknowledged: held } = judge(audit, doc.acknowledged, level, today)
-  for (const v of held) {
+  const verdict = judge(audit, doc.acknowledged, level, today)
+  for (const v of verdict.acknowledged) {
     const own = doc.acknowledged[v.name]
     console.log(
       `  ○ ${v.name} (${v.severity}) ` +
-        (own ? `acknowledged until ${own.reviewBy}` : 'vulnerable only through acknowledged packages')
+        (own
+          ? `acknowledged until ${own.reviewBy}`
+          : 'vulnerable only through acknowledged packages')
     )
   }
-  if (unacknowledged.length > 0) {
-    console.error(`FAIL: ${unacknowledged.length} ${level}-or-above package(s) in ${manifest} that nothing acknowledges:`)
-    for (const v of unacknowledged) {
-      const ids = v.via.filter((x): x is Advisory => typeof x !== 'string').map(a => ghsaOf(a) ?? a.title)
+  for (const v of verdict.held) {
+    console.log(
+      `  ! ${v.name}: a fix in range, held by FORGE-121's wait until ` +
+        `${doc.acknowledged[v.name]?.fixHeldUntil}; adopt it then and delete the row`
+    )
+  }
+  for (const v of verdict.major) {
+    console.log(`  ! ${v.name}: only a breaking upgrade fixes it, which is a decision, not a sweep`)
+  }
+  let failed = false
+  if (verdict.unacknowledged.length > 0) {
+    failed = true
+    console.error(
+      `FAIL: ${verdict.unacknowledged.length} ${level}-or-above package(s) in ${manifest} that nothing acknowledges:`
+    )
+    for (const v of verdict.unacknowledged) {
+      const ids = v.via
+        .filter((x): x is Advisory => typeof x !== 'string')
+        .map(a => ghsaOf(a) ?? a.title)
       console.error(`  ✗ ${v.name} (${v.severity})${ids.length ? `: ${ids.join(', ')}` : ''}`)
     }
-    return 1
   }
+  if (verdict.fixable.length > 0) {
+    failed = true
+    console.error(
+      `FAIL: ${verdict.fixable.length} acknowledged package(s) in ${manifest} that npm can fix within range. ` +
+        `A package fixable in range is fixed, not acknowledged: take the fix and delete the row.`
+    )
+    for (const v of verdict.fixable) console.error(`  ✗ ${v.name} (${v.severity})`)
+  }
+  if (failed) return 1
   console.log(`PASS: no ${level}-or-above advisory in ${manifest} that is not acknowledged`)
   return 0
 }
