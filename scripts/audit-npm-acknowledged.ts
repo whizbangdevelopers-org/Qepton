@@ -29,12 +29,18 @@
  *   is reported as held through that day and fails the day after. A breaking fix is reported,
  *   never failed, since taking it is a decision. Ported 2026-12-01 from the template's and
  *   Weaver's audit-security.ts, where the same recheck and hold were built.
+ * - A row names the manifests it applies to (`manifests`, relative to this package, `.` for it),
+ *   and acknowledges nothing in any other. In each it names, every advisory it lists must still be
+ *   reported by that manifest's audit, at any severity, or the run FAILS: a row excusing nothing is
+ *   an excuse signed for the next advisory on the package. Found 2026-12-01, when a row in three
+ *   sibling repositories outlived an advisory GitHub had withdrawn (GHSA-fc5q-39xc-vjpf, picomatch)
+ *   by thirteen days with nothing saying so.
  * It refuses to judge any manifest until its corpus passes, and exits 2 on a refusal.
  */
 
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -62,6 +68,8 @@ export interface Row {
   category: string
   reason: string
   advisories: string[]
+  /** The manifests, relative to this package (`.` for it), where the row acknowledges. */
+  manifests: string[]
   addedAt: string
   reviewBy: string
   /** The day the row was last re-measured, when later than addedAt. */
@@ -84,10 +92,18 @@ function addDays(iso: string, days: number): string {
 const ghsaOf = (a: Advisory): string | null =>
   /(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})$/.exec(a.url ?? '')?.[1] ?? null
 
-/** Whether an advisory is acknowledged by an unexpired row naming its package and its id. */
-function advisoryAcknowledged(a: Advisory, rows: Record<string, Row>, today: string): boolean {
+/**
+ * Whether an advisory is acknowledged by an unexpired row naming its package, its id and the
+ * manifest being judged.
+ */
+function advisoryAcknowledged(
+  a: Advisory,
+  rows: Record<string, Row>,
+  today: string,
+  manifest: string
+): boolean {
   const row = rows[a.name]
-  if (!row || row.reviewBy < today) return false
+  if (!row || row.reviewBy < today || !row.manifests.includes(manifest)) return false
   const id = ghsaOf(a)
   return id !== null && row.advisories.includes(id)
 }
@@ -98,6 +114,7 @@ function acknowledged(
   vulns: Record<string, Vulnerability>,
   rows: Record<string, Row>,
   today: string,
+  manifest: string,
   seen: Set<string> = new Set()
 ): boolean {
   const v = vulns[name]
@@ -105,9 +122,36 @@ function acknowledged(
   const next = new Set(seen).add(name)
   return v.via.every(x =>
     typeof x === 'string'
-      ? acknowledged(x, vulns, rows, today, next)
-      : advisoryAcknowledged(x, rows, today)
+      ? acknowledged(x, vulns, rows, today, manifest, next)
+      : advisoryAcknowledged(x, rows, today, manifest)
   )
+}
+
+/**
+ * The advisories rows acknowledge in `manifest` that its audit no longer reports at any severity,
+ * as `<package> <GHSA id>`. Each is a row, or part of one, that excuses nothing here.
+ */
+export function deadAdvisories(
+  audit: { vulnerabilities?: Record<string, Vulnerability> },
+  rows: Record<string, Row>,
+  manifest: string
+): string[] {
+  const reported = new Set<string>()
+  for (const v of Object.values(audit.vulnerabilities ?? {})) {
+    for (const x of v.via) {
+      if (typeof x === 'string') continue
+      const id = ghsaOf(x)
+      if (id) reported.add(`${x.name} ${id}`)
+    }
+  }
+  const dead: string[] = []
+  for (const [pkg, r] of Object.entries(rows)) {
+    if (!r.manifests.includes(manifest)) continue
+    for (const id of r.advisories) {
+      if (!reported.has(`${pkg} ${id}`)) dead.push(`${pkg} ${id}`)
+    }
+  }
+  return dead.sort()
 }
 
 /**
@@ -134,7 +178,8 @@ export function judge(
   audit: { vulnerabilities?: Record<string, Vulnerability> },
   rows: Record<string, Row>,
   level: Severity,
-  today: string
+  today: string,
+  manifest: string
 ): {
   unacknowledged: Vulnerability[]
   acknowledged: Vulnerability[]
@@ -153,7 +198,7 @@ export function judge(
   }
   for (const v of Object.values(vulns)) {
     if (SEVERITY.indexOf(v.severity) < floor) continue
-    if (!acknowledged(v.name, vulns, rows, today)) {
+    if (!acknowledged(v.name, vulns, rows, today, manifest)) {
       out.unacknowledged.push(v)
       continue
     }
@@ -177,6 +222,7 @@ function selfTest(): string[] {
       category: 'build-time-only',
       reason: 'corpus',
       advisories: [GHSA],
+      manifests: ['.', 'src-electron'],
       addedAt: '2026-12-01',
       reviewBy: '2026-12-04'
     }
@@ -297,12 +343,81 @@ function selfTest(): string[] {
     }
   ]
   for (const c of cases) {
-    const got = judge(audit(c.vulns), rows, c.level, c.today)
+    const got = judge(audit(c.vulns), rows, c.level, c.today, '.')
       .unacknowledged.map(v => v.name)
       .sort()
     const want = [...c.open].sort()
     if (JSON.stringify(got) !== JSON.stringify(want)) {
       failures.push(`${c.label}: open ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)
+    }
+  }
+  const elsewhere = judge(audit([crossSpawn]), rows, 'critical', '2026-12-02', 'src-capacitor')
+  if (elsewhere.unacknowledged.map(v => v.name).join() !== 'cross-spawn') {
+    failures.push(
+      'CATCH an acknowledged advisory in a manifest its row does not name: acknowledged'
+    )
+  }
+
+  // Rows that excuse nothing. A row's advisory counts as reported at any severity, whatever the
+  // run's level, since the row is judged on whether npm still knows the advisory here at all.
+  const second = 'GHSA-aaaa-bbbb-cccc'
+  const twoIds: Record<string, Row> = {
+    'cross-spawn': { ...rows['cross-spawn'], advisories: [GHSA, second] }
+  }
+  const deadCases: {
+    label: string
+    vulns: Vulnerability[]
+    rows: Record<string, Row>
+    manifest: string
+    dead: string[]
+  }[] = [
+    {
+      label: 'CATCH an acknowledged advisory this manifest no longer reports, the picomatch shape',
+      vulns: [],
+      rows,
+      manifest: '.',
+      dead: [`cross-spawn ${GHSA}`]
+    },
+    {
+      label: "CATCH one of a row's two advisories no longer reported",
+      vulns: [crossSpawn],
+      rows: twoIds,
+      manifest: '.',
+      dead: [`cross-spawn ${second}`]
+    },
+    {
+      label: 'CATCH the same advisory reported on another package does not keep the row',
+      vulns: [{ name: 'tar', severity: 'critical', via: [adv('tar', GHSA)] }],
+      rows,
+      manifest: '.',
+      dead: [`cross-spawn ${GHSA}`]
+    },
+    {
+      label: 'IGNORE an acknowledged advisory this manifest reports',
+      vulns: [crossSpawn],
+      rows,
+      manifest: 'src-electron',
+      dead: []
+    },
+    {
+      label: 'IGNORE a reported advisory below the run level: still reported',
+      vulns: [{ ...crossSpawn, severity: 'moderate', via: [adv('cross-spawn', GHSA, 'moderate')] }],
+      rows,
+      manifest: '.',
+      dead: []
+    },
+    {
+      label: 'IGNORE a manifest the row does not name',
+      vulns: [],
+      rows,
+      manifest: 'src-capacitor',
+      dead: []
+    }
+  ]
+  for (const c of deadCases) {
+    const got = deadAdvisories(audit(c.vulns), c.rows, c.manifest)
+    if (JSON.stringify(got) !== JSON.stringify(c.dead)) {
+      failures.push(`${c.label}: dead ${JSON.stringify(got)}, not ${JSON.stringify(c.dead)}`)
     }
   }
 
@@ -378,7 +493,7 @@ function selfTest(): string[] {
     const got = recheck(c.v, c.rows, c.today)
     if (got !== c.want) failures.push(`${c.label}: ${got}, not ${c.want}`)
   }
-  if (judge(audit([fixed(true)]), rows, 'critical', '2026-12-02').fixable.length !== 1) {
+  if (judge(audit([fixed(true)]), rows, 'critical', '2026-12-02', '.').fixable.length !== 1) {
     failures.push('CATCH judge reports a fix in range as fixable: it did not')
   }
 
@@ -420,6 +535,12 @@ function selfTest(): string[] {
       refused: true
     },
     { label: 'CATCH a row naming no advisories', rows: row({ advisories: [] }), refused: true },
+    { label: 'CATCH a row naming no manifests', rows: row({ manifests: [] }), refused: true },
+    {
+      label: 'CATCH a row naming a manifest outside this package',
+      rows: row({ manifests: ['../Qepton'] }),
+      refused: true
+    },
     { label: 'CATCH a row with no reason', rows: row({ reason: 'short' }), refused: true }
   ]
   for (const c of rowCases) {
@@ -427,7 +548,7 @@ function selfTest(): string[] {
       failures.push(`${c.label}: ${c.refused ? 'not refused' : `refused: ${rowsProblem(c.rows)}`}`)
     }
   }
-  corpusSize = cases.length + recheckCases.length + 1 + rowCases.length
+  corpusSize = cases.length + 1 + deadCases.length + recheckCases.length + 1 + rowCases.length
   return failures
 }
 
@@ -438,6 +559,13 @@ export function rowsProblem(rows: Record<string, Row>): string | null {
   for (const [pkg, r] of Object.entries(rows)) {
     if (!Array.isArray(r.advisories) || r.advisories.length === 0) {
       return `${pkg}'s row names no advisories, so it would acknowledge any advisory on the package`
+    }
+    if (
+      !Array.isArray(r.manifests) ||
+      r.manifests.length === 0 ||
+      r.manifests.some(m => typeof m !== 'string' || isAbsolute(m) || m.split('/').includes('..'))
+    ) {
+      return `${pkg}'s row must name the manifests it applies to, relative to this package ('.' for it)`
     }
     if (!ISO_DATE.test(r.reviewBy ?? '')) return `${pkg}'s row has no reviewBy date`
     if (!ISO_DATE.test(r.addedAt ?? '')) return `${pkg}'s row has no addedAt date`
@@ -505,7 +633,10 @@ function main(): number {
     return 2
   }
   const today = new Date().toISOString().slice(0, 10)
-  const verdict = judge(audit, doc.acknowledged, level, today)
+  // The manifest as rows name it: relative to this package, '.' for the package itself.
+  const named = relative(dirname(HERE), manifest) || '.'
+  const verdict = judge(audit, doc.acknowledged, level, today, named)
+  const dead = deadAdvisories(audit, doc.acknowledged, named)
   for (const v of verdict.acknowledged) {
     const own = doc.acknowledged[v.name]
     console.log(
@@ -544,6 +675,15 @@ function main(): number {
         `A package fixable in range is fixed, not acknowledged: take the fix and delete the row.`
     )
     for (const v of verdict.fixable) console.error(`  ✗ ${v.name} (${v.severity})`)
+  }
+  if (dead.length > 0) {
+    failed = true
+    console.error(
+      `FAIL: ${dead.length} acknowledged advisory(s) for ${named} that its npm audit no longer reports. ` +
+        `Delete each from its row, or the row: it was fixed, or withdrawn ` +
+        `(gh api /advisories/<GHSA id> shows withdrawn_at).`
+    )
+    for (const d of dead) console.error(`  ✗ ${d}`)
   }
   if (failed) return 1
   console.log(`PASS: no ${level}-or-above advisory in ${manifest} that is not acknowledged`)
