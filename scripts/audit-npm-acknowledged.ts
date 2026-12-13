@@ -20,7 +20,12 @@
  * - A row names the advisories it acknowledges (`advisories`, GHSA ids). A new advisory on the same
  *   package is not acknowledged by it.
  * - A package npm marks vulnerable only through others (`via` names packages) is acknowledged only
- *   when every one of them is; a cycle, or a package npm does not describe, is not.
+ *   when every one of them is; a cycle, or a package npm does not describe, is not. Only a path at
+ *   or above the run's level counts, since only such a path can put the package at that level: a
+ *   moderate path under a high package is judged by a run at moderate, as a moderate package alone
+ *   would be. Until 2026-12-13 every path counted, so at --level high app-builder-lib, high only
+ *   through an acknowledged tar, failed on its five moderate paths (minimatch, @electron/asar and
+ *   others), which no high run reports on their own. A path whose severity npm does not give counts.
  * - A row whose `reviewBy` has passed acknowledges nothing, so the gate refuses again that day.
  * - A package that carries an acknowledged advisory itself, and that npm says can be fixed within
  *   its range (`fixAvailable`), FAILS: the allowlist says such a package is fixed, not
@@ -108,21 +113,30 @@ function advisoryAcknowledged(
   return id !== null && row.advisories.includes(id)
 }
 
-/** Whether every path that makes `name` vulnerable ends in an acknowledged advisory. */
+/**
+ * Whether every path that makes `name` vulnerable at or above `floor` ends in an acknowledged
+ * advisory. A path below `floor` cannot raise `name` to it; one whose severity npm does not give
+ * is taken as critical, so it always counts.
+ */
 function acknowledged(
   name: string,
   vulns: Record<string, Vulnerability>,
   rows: Record<string, Row>,
   today: string,
   manifest: string,
+  floor: number,
   seen: Set<string> = new Set()
 ): boolean {
   const v = vulns[name]
   if (!v || seen.has(name) || v.via.length === 0) return false
   const next = new Set(seen).add(name)
-  return v.via.every(x =>
+  const severityOf = (x: string | Advisory): number =>
+    SEVERITY.indexOf((typeof x === 'string' ? vulns[x]?.severity : x.severity) ?? 'critical')
+  const counted = v.via.filter(x => severityOf(x) >= floor)
+  if (counted.length === 0) return false
+  return counted.every(x =>
     typeof x === 'string'
-      ? acknowledged(x, vulns, rows, today, manifest, next)
+      ? acknowledged(x, vulns, rows, today, manifest, floor, next)
       : advisoryAcknowledged(x, rows, today, manifest)
   )
 }
@@ -198,7 +212,7 @@ export function judge(
   }
   for (const v of Object.values(vulns)) {
     if (SEVERITY.indexOf(v.severity) < floor) continue
-    if (!acknowledged(v.name, vulns, rows, today, manifest)) {
+    if (!acknowledged(v.name, vulns, rows, today, manifest, floor)) {
       out.unacknowledged.push(v)
       continue
     }
@@ -273,6 +287,57 @@ function selfTest(): string[] {
       level: 'high',
       today: '2026-12-02',
       open: ['tar', 'builder']
+    },
+    {
+      // app-builder-lib on 2026-12-13: high only through tar, acknowledged, and moderate through
+      // minimatch and four others, which no run at high reports on their own.
+      label: 'IGNORE a path below the level, beside an acknowledged one at it',
+      vulns: [
+        crossSpawn,
+        {
+          name: 'glob',
+          severity: 'moderate',
+          via: [adv('glob', 'GHSA-aaaa-bbbb-cccc', 'moderate')]
+        },
+        { name: 'builder', severity: 'critical', via: ['cross-spawn', 'glob'] }
+      ],
+      level: 'high',
+      today: '2026-12-02',
+      open: []
+    },
+    {
+      label: 'CATCH the same path at its own level',
+      vulns: [
+        crossSpawn,
+        {
+          name: 'glob',
+          severity: 'moderate',
+          via: [adv('glob', 'GHSA-aaaa-bbbb-cccc', 'moderate')]
+        },
+        { name: 'builder', severity: 'critical', via: ['cross-spawn', 'glob'] }
+      ],
+      level: 'moderate',
+      today: '2026-12-02',
+      open: ['glob', 'builder']
+    },
+    {
+      label: 'CATCH a path whose severity npm does not give, which counts at every level',
+      vulns: [
+        crossSpawn,
+        { name: 'builder', severity: 'critical', via: ['cross-spawn', 'undescribed'] }
+      ],
+      level: 'critical',
+      today: '2026-12-02',
+      open: ['builder']
+    },
+    {
+      label: 'CATCH a package at the level with no path at it, which npm should not report',
+      vulns: [
+        { name: 'odd', severity: 'high', via: [adv('odd', 'GHSA-aaaa-bbbb-cccc', 'moderate')] }
+      ],
+      level: 'high',
+      today: '2026-12-02',
+      open: ['odd']
     },
     {
       label: 'CATCH a new advisory on an acknowledged package',
