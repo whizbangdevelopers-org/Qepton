@@ -96,9 +96,9 @@ file_diff() {
 
 file_head() {
   if [ "$MODE" = index ]; then
-    git -C "$ROOT" show ":$PREFIX$1" 2>/dev/null | head -n 5
+    git -C "$ROOT" show ":$PREFIX$1" 2>/dev/null | sed -n 1,5p
   else
-    git -C "$ROOT" show "$SHA:$PREFIX$1" 2>/dev/null | head -n 5
+    git -C "$ROOT" show "$SHA:$PREFIX$1" 2>/dev/null | sed -n 1,5p
   fi
 }
 
@@ -120,7 +120,7 @@ substantive() {
 judge() {
   local msg="$1" st path rest old feature=() page=() has_test=0 has_e2e=0 has_doc=0
   local reason
-  reason="$(grep -oE '\[skip-e2e-check:[[:space:]]*[^]]*[^][:space:]][^]]*\]' <<<"$msg" | head -n 1)"
+  reason="$(grep -oE '\[skip-e2e-check:[[:space:]]*[^]]*[^][:space:]][^]]*\]' <<<"$msg" | sed -n 1p)"
   if [ -n "$reason" ]; then
     echo "verify-lands-with-tests: skipped — ${reason}"
     return 0
@@ -139,7 +139,7 @@ judge() {
     case "$st" in D*) continue ;; esac
     if [[ "$path" =~ $TEST_RE ]]; then has_test=1; fi
     if [[ "$path" =~ $E2E_RE ]]; then has_e2e=1; fi
-    if [[ "$path" =~ $DOC_RE ]] && ! file_head "$path" | grep -q 'GENERATED'; then has_doc=1; fi
+    if [[ "$path" =~ $DOC_RE ]] && ! file_head "$path" | grep 'GENERATED' >/dev/null; then has_doc=1; fi
     if [[ "$path" =~ $FEATURE_RE ]] && ! [[ "$path" =~ $NOT_FEATURE_RE ]] && substantive "$path" "$old"; then
       feature+=("$path")
     fi
