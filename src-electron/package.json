@@ -8,6 +8,9 @@
     "electron": "^43.8.6",
     "electron-builder": "^26.15.3"
   },
+  "overrides": {
+    "plist": "^5.2.2"
+  },
   "allowScripts": {
     "electron-winstaller": false
   }
