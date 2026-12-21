@@ -96,7 +96,6 @@
     "markdown-it-task-lists": "^2.1.1",
     "moment": "^2.30.0",
     "nconf": "^0.13.0",
-    "notebookjs": "^0.8.3",
     "pinia": "^4.0.3",
     "pinia-plugin-persistedstate": "^4.7.1",
     "prettier": "^3.9.9",
@@ -137,6 +136,7 @@
     "eslint-plugin-vue": "^9.19.2",
     "globals": "^17.13.0",
     "js-yaml": "4.3.2",
+    "jsdom": "^29.1.1",
     "prettier": "^3.9.9",
     "sass": "^1.97.3",
     "tsx": "^4.23.15",
@@ -156,7 +156,8 @@
   "overrides": {
     "@vscode/markdown-it-katex": {
       "katex": "$katex"
-    }
+    },
+    "plist": "^5.2.2"
   },
   "allowScripts": {
     "@parcel/watcher": false,
