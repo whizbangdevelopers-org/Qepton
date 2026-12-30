@@ -1,6 +1,6 @@
 {
   "_doc": "Acknowledged security advisories: SINGLE SOURCE read by scripts/audit-npm-acknowledged.ts, which both npm audit gates run (the pre-push hook's critical gate over every manifest with a lockfile, and test:security at high over the root). Each row is a PACKAGE, the advisories (GHSA ids) it acknowledges and the manifests it acknowledges them in (manifests, relative to code/Qepton-Dev, \".\" for it, and nowhere else), with a category, a reason measured here, and a reviewBy date after which it acknowledges nothing, so the gate refuses again that day. A package npm marks vulnerable only through others is acknowledged only when every path ends in an acknowledged advisory; anything else fails. A package fixable within its semver range is fixed, not acknowledged, unless FORGE-121 (Every dependency version waits 6 days before a WBD repo or the sealed mirror adopts it; security updates get no automatic bypass, only an approved and recorded exception) holds its fix, and then only for those days, with Mark's approval: the row names the last day of the hold in fixHeldUntil, at most six days after addedAt (or a later reviewedAt) and no later than reviewBy, and the auditor fails an acknowledged package npm can fix in range on any day outside that hold. In each manifest a row names, every advisory it lists must still be reported by that manifest's npm audit, at any severity, or the gate fails: a row excusing nothing is an excuse signed for the next advisory on the package (added 2026-12-01, after a row for an advisory GitHub had withdrawn outlived it by thirteen days in three sibling repositories). Same shape as the template's and Gantry's security-allowlist.json, with advisories and manifests named per row.",
-  "_lastReviewed": "2026-12-17",
+  "_lastReviewed": "2026-12-30",
   "_categories": {
     "build-time-only": "Pulled only by build, lint or packaging tooling (devDependencies), never in a production tree: npm ls --omit=dev shows it absent.",
     "context-safe": "The advisory's exploit precondition is not met by how the package is used here. Must document the specific precondition per package."
@@ -34,6 +34,23 @@
       "addedAt": "2026-12-13",
       "reviewedAt": "2026-12-17",
       "reviewBy": "2027-01-16"
+    },
+    "html-minifier-terser": {
+      "category": "context-safe",
+      "advisories": [
+        "GHSA-64vc-xmc6-68xc",
+        "GHSA-8hjf-fpv2-qp3w",
+        "GHSA-8qm5-hj8f-2jcg",
+        "GHSA-fqqw-8w82-9whr",
+        "GHSA-rhj3-8v7v-9x9v",
+        "GHSA-w94h-pxwq-2r67",
+        "GHSA-xj2w-hgmw-33h3",
+        "GHSA-xwg2-h89f-j6f4"
+      ],
+      "manifests": ["."],
+      "reason": "Eight advisories, all published 2026-12-30: GHSA-8hjf-fpv2-qp3w (denial of service through quadratic processing time) and GHSA-fqqw-8w82-9whr (template injection through escaped delimiters that minification decodes) high; GHSA-rhj3-8v7v-9x9v, GHSA-64vc-xmc6-68xc, GHSA-w94h-pxwq-2r67, GHSA-8qm5-hj8f-2jcg, GHSA-xj2w-hgmw-33h3 and GHSA-xwg2-h89f-j6f4 (cross-site scripting in minified output) moderate. Every version through 8.0.0 is affected and none is patched; 8.0.0 (2026-12-26) is the latest, so there is nothing to move to. npm audit's only offered fix is @quasar/app-vite 1.8.2 (2024-04-20), two majors down, whose html-minifier ^4 is inside these advisories' html-minifier ranges, so it is not one. It is reached only through @quasar/app-vite 3.10.1, a devDependency (npm ls html-minifier-terser --omit=dev is empty), and only the root lockfile carries it. app-vite's lib/plugins/vite.html.js minifies this repo's own index.html template at build time with Quasar's default htmlMinifyOptions (removeComments, collapseWhitespace, removeAttributeQuotes, collapseBooleanAttributes, removeScriptTypeAttributes); quasar.config.js sets none of its own. Every advisory needs untrusted text in the minifier's input (GHSA-8hjf-fpv2-qp3w: 'applications that minify untrusted HTML'; GHSA-fqqw-8w82-9whr: 'the file contains untrusted text before it is minified'), and three also need an option that is off here: minifyURLs (GHSA-64vc-xmc6-68xc), processScripts with decodeEntities or minifyCSS (GHSA-w94h-pxwq-2r67), minifyJS or minifyCSS (GHSA-xj2w-hgmw-33h3). Here the input is developer-written, and page content is inserted after minification. The minifier is not shipped, but its output, index.html, is, so this row is context-safe rather than build-time-only. The fixes are being published in html-minifier, the same author's package, which app-vite is not built against; html-minifier-next is deprecated and will not be patched. Mark, 2026-12-30: acknowledge in all four Quasar repos (Weaver, the template, Gantry and Qepton). Remove when html-minifier-terser publishes a fix, app-vite moves off it, or a swap to html-minifier is adopted after FORGE-121's wait. Re-measure at reviewBy rather than re-reading this.",
+      "addedAt": "2026-12-30",
+      "reviewBy": "2027-01-13"
     }
   }
 }
