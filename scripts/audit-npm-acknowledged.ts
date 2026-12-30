@@ -40,6 +40,8 @@
  *   an excuse signed for the next advisory on the package. Found 2026-12-01, when a row in three
  *   sibling repositories outlived an advisory GitHub had withdrawn (GHSA-fc5q-39xc-vjpf, picomatch)
  *   by thirteen days with nothing saying so.
+ * - A manifest npm audit could not scan is refused, never judged: what npm printed must carry a
+ *   report (`auditReportOf`). Until 2026-12-30 an unreachable registry read as a clean manifest.
  * It refuses to judge any manifest until its corpus passes, and exits 2 on a refusal.
  */
 
@@ -139,6 +141,50 @@ function acknowledged(
       ? acknowledged(x, vulns, rows, today, manifest, floor, next)
       : advisoryAcknowledged(x, rows, today, manifest)
   )
+}
+
+/**
+ * Pure: is what `npm audit --json` printed an audit REPORT, or npm saying it could not make one?
+ *
+ * A report carries `auditReportVersion`, or both `metadata` and `vulnerabilities`. A failure is
+ * JSON too: with the registry unreachable npm prints `{"message": "request to … failed", "error":
+ * {…}}` on stdout, which parses, has no `vulnerabilities`, and so read as a clean manifest. Measured
+ * 2026-12-30: pointed at a dead registry, `--manifest src-electron --level critical` printed PASS,
+ * and an ETIMEDOUT during a push read the root as reporting none of its 27 acknowledged advisories.
+ * Positive evidence of a report is required, never the absence of an error key, the rule the
+ * template's audit-security.ts (`classifyAuditPayload`) has held since 2026-08-24.
+ */
+export function auditReportOf(
+  stdout: string
+): { report: { vulnerabilities?: Record<string, Vulnerability> } } | { refused: string } {
+  if (!stdout.trim()) return { refused: 'npm audit printed nothing' }
+  let json: unknown
+  try {
+    json = JSON.parse(stdout)
+  } catch {
+    return { refused: 'npm audit printed no JSON' }
+  }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+    return { refused: 'npm audit printed JSON that is not an object' }
+  }
+  const o = json as {
+    auditReportVersion?: unknown
+    metadata?: unknown
+    vulnerabilities?: Record<string, Vulnerability>
+    message?: unknown
+    error?: { code?: unknown; summary?: unknown; detail?: unknown }
+  }
+  if (
+    o.auditReportVersion !== undefined ||
+    (o.metadata !== undefined && o.vulnerabilities !== undefined)
+  ) {
+    return { report: o }
+  }
+  const why =
+    [o.error?.summary, o.error?.detail, o.error?.code, o.message].find(
+      (x): x is string => typeof x === 'string' && x.trim() !== ''
+    ) ?? 'no audit report in what it printed'
+  return { refused: `npm audit did not run: ${why.slice(0, 200)}` }
 }
 
 /**
@@ -613,7 +659,57 @@ function selfTest(): string[] {
       failures.push(`${c.label}: ${c.refused ? 'not refused' : `refused: ${rowsProblem(c.rows)}`}`)
     }
   }
-  corpusSize = cases.length + 1 + deadCases.length + recheckCases.length + 1 + rowCases.length
+
+  // What npm printed: a report, or a refusal. The first case is the envelope npm printed on
+  // 2026-12-30 with the registry unreachable, verbatim; the run read it as a clean manifest.
+  const payloadCases: { label: string; stdout: string; refused: boolean }[] = [
+    {
+      label: "CATCH npm's envelope for a registry it could not reach",
+      stdout: JSON.stringify({
+        message:
+          'request to http://127.0.0.1:9/-/npm/v1/security/advisories/bulk failed, reason: connect ECONNREFUSED 127.0.0.1:9',
+        error: { summary: '', detail: '' }
+      }),
+      refused: true
+    },
+    {
+      label: "CATCH a missing lockfile, npm's own refusal",
+      stdout: JSON.stringify({
+        error: { code: 'ENOLOCK', summary: 'This command requires an existing lockfile.', detail: '' }
+      }),
+      refused: true
+    },
+    {
+      label: 'CATCH metadata with no vulnerabilities',
+      stdout: JSON.stringify({ metadata: {} }),
+      refused: true
+    },
+    { label: 'CATCH no output at all', stdout: '', refused: true },
+    { label: 'CATCH output that is not JSON', stdout: 'npm error code ETIMEDOUT', refused: true },
+    {
+      label: 'IGNORE a clean report',
+      stdout: JSON.stringify({ auditReportVersion: 2, vulnerabilities: {}, metadata: {} }),
+      refused: false
+    },
+    {
+      label: 'IGNORE a report with both parts and no auditReportVersion',
+      stdout: JSON.stringify({ vulnerabilities: {}, metadata: {} }),
+      refused: false
+    }
+  ]
+  for (const c of payloadCases) {
+    if ('refused' in auditReportOf(c.stdout) !== c.refused) {
+      failures.push(`${c.label}: ${c.refused ? 'read as a report' : 'refused'}`)
+    }
+  }
+  corpusSize =
+    cases.length +
+    1 +
+    deadCases.length +
+    recheckCases.length +
+    1 +
+    rowCases.length +
+    payloadCases.length
   return failures
 }
 
@@ -688,15 +784,16 @@ function main(): number {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024
   })
-  let audit: { vulnerabilities?: Record<string, Vulnerability> }
-  try {
-    audit = JSON.parse(ran.stdout)
-  } catch {
+  const read = auditReportOf(ran.stdout ?? '')
+  if ('refused' in read) {
+    const stderr = (ran.stderr ?? '').trim().slice(0, 300)
     console.error(
-      `REFUSED: npm audit in ${manifest} answered no JSON: ${ran.stderr.trim().slice(0, 300)}`
+      `REFUSED: ${manifest} was not audited, so nothing in it is judged. ${read.refused}` +
+        (stderr ? ` (stderr: ${stderr})` : '')
     )
     return 2
   }
+  const audit = read.report
   const today = new Date().toISOString().slice(0, 10)
   // The manifest as rows name it: relative to this package, '.' for the package itself.
   const named = relative(dirname(HERE), manifest) || '.'
