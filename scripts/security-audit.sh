@@ -17,6 +17,15 @@ echo "Running security audit..."
 # Get audit data
 AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
 
+# A registry npm cannot reach prints a JSON error with no `metadata`, and every count below then
+# read 0, written into the report as a clean audit (measured 2026-12-30 against a dead registry).
+# Only a payload that carries npm's counts is a report; refuse before the report file is touched.
+if ! echo "$AUDIT_JSON" | jq -e '.metadata.vulnerabilities | type == "object"' >/dev/null 2>&1; then
+  WHY=$(echo "$AUDIT_JSON" | jq -r '.message // .error.summary // empty' 2>/dev/null || true)
+  echo "COULD NOT SCAN: npm audit produced no report${WHY:+ ($WHY)}. $OUTPUT_FILE is unchanged."
+  exit 2
+fi
+
 # Extract counts
 CRITICAL=$(echo "$AUDIT_JSON" | jq '.metadata.vulnerabilities.critical // 0')
 HIGH=$(echo "$AUDIT_JSON" | jq '.metadata.vulnerabilities.high // 0')
