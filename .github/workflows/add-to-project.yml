@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Add issue to project
         id: add-project
-        uses: actions/add-to-project@v1.0.2
+        uses: actions/add-to-project@v2.0.1
         with:
           project-url: ${{ env.PROJECT_URL }}
           github-token: ${{ secrets.PROJECT_PAT }}
