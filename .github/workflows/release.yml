@@ -34,7 +34,7 @@ jobs:
         run: bash scripts/validate-icons.sh
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
